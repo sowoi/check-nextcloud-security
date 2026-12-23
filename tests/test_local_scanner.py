@@ -18,7 +18,7 @@ from nextcloud_local_scan.scanner import (
     failed_extra_checks,
     scan,
 )
-from nextcloud_local_scan.serverinfo import ServerInfoSettings
+from nextcloud_local_scan.serverinfo import ServerInfoSettings, UpdateInfo
 
 STATUS = {
     "installed": True,
@@ -252,3 +252,66 @@ def test_a_catch_all_frontend_does_not_report_exposed_paths(instance):
     result = scan(host, _settings(), ServerInfoSettings(mode="off"))
 
     assert [check for check in failed_extra_checks(result) if check.startswith("exposed:")] == []
+
+
+@pytest.mark.parametrize(
+    ("available_version", "overrides", "rating", "latest_in_branch"),
+    [
+        # A missing patch release costs the A+.
+        ("30.0.4.0", {}, 4, False),
+        # Fully patched on a supported branch: the next major is only a hint.
+        ("31.0.1.0", {}, 5, True),
+        # Without the schedule nobody vouches for the installed branch.
+        ("31.0.1.0", {"use_release_schedule": False}, 3, True),
+        # An unsupported branch stays end of life.
+        ("31.0.1.0", {"supported_majors": (32, 31)}, 0, True),
+    ],
+)
+def test_updater_server_offer_is_rated(
+    instance, mocker, available_version, overrides, rating, latest_in_branch
+):
+    """The updater server fallback distinguishes patches from major upgrades."""
+    host = instance()
+    mocker.patch(
+        "nextcloud_local_scan.scanner._query_updater_server",
+        return_value={"available": True, "eol": False, "available_version": available_version},
+    )
+
+    result = scan(
+        host,
+        _settings(extra_checks=False, use_updater_server=True, **overrides),
+        ServerInfoSettings(mode="off"),
+    )
+
+    assert result["rating"] == rating
+    assert result["latestVersionInBranch"] is latest_in_branch
+    assert result["updates"]["available"] is True
+    assert result["updates"]["availableVersion"] == available_version
+
+
+def test_known_php_version_reaches_the_updater_server(instance, mocker):
+    """PHP data from serverinfo is used for the query and kept in the result."""
+    host = instance()
+    mocker.patch(
+        "nextcloud_local_scan.scanner.fetch_update_info",
+        return_value=UpdateInfo(php_version="8.3.12", php_source="api", source="serverinfo API"),
+    )
+    query = mocker.patch(
+        "nextcloud_local_scan.scanner._query_updater_server", return_value={"available": False}
+    )
+
+    result = scan(host, _settings(use_updater_server=True), ServerInfoSettings(mode="api"))
+
+    assert query.call_args.args[2] == "8.3.12"
+    assert result["updates"]["phpVersion"] == "8.3.12"
+    assert result["updates"]["phpSource"] == "api"
+
+
+def test_owncloud_does_not_ask_the_nextcloud_updater_server(instance, mocker):
+    """ownCloud must never be offered a Nextcloud release."""
+    host = instance(status_payload=dict(STATUS, productname="ownCloud", version="10.15.0.2"))
+    query = mocker.patch("nextcloud_local_scan.scanner._query_updater_server")
+
+    scan(host, _settings(use_updater_server=True), ServerInfoSettings(mode="off"))
+
+    query.assert_not_called()

@@ -139,9 +139,9 @@ An approximation of the published 0-5 scale, evaluated in this order:
 | 0 | F | End of life |
 | 1 | E | Vulnerability with severity critical or high |
 | 2 | D | Any other known vulnerability |
-| 3 | C | A whole major release behind |
+| 3 | C | A whole major release behind, and the installed branch is not known to be supported (e.g. `use_release_schedule: false`) |
 | 4 | A | Update available within the branch |
-| 5 | A+ | Up to date |
+| 5 | A+ | Up to date, or fully patched on a supported branch while a newer major release is available |
 
 then capped by the worst failed additional check. Upstream may weigh the same
 evidence differently, so treat a one-grade difference as normal and compare
