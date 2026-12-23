@@ -34,6 +34,7 @@ from typing import Any
 
 import requests
 
+from .php import parse_php_version
 from .serverinfo import ServerInfoSettings, UpdateInfo, fetch_update_info
 from .versions import (
     compare_versions,
@@ -48,6 +49,11 @@ from .vulndb import VulnerabilityDatabase, load_database
 LOGGER = logging.getLogger("check_nextcloud.scanner")
 
 UPDATER_SERVER_URL = "https://updates.nextcloud.com/updater_server/"
+# The updater server hides every release whose minimum PHP version is not met and
+# then answers with an empty document, which is indistinguishable from "up to
+# date". It checks a lower bound only, so an unknown PHP version is sent as one
+# that satisfies every current and future requirement.
+UPDATER_FALLBACK_PHP = (99, 0, 0)
 
 # Headers reported by scan.nextcloud.com in setup.headers.
 SCAN_HEADERS: tuple[str, ...] = (
@@ -457,18 +463,26 @@ def _updater_element(body: str, name: str) -> str | None:
     return match.group(1).strip() if match else None
 
 
-def _query_updater_server(version: str, settings: ScannerSettings) -> dict[str, Any]:
+def _query_updater_server(
+    version: str, settings: ScannerSettings, php_version: str | None = None
+) -> dict[str, Any]:
     """
     Ask the official updater server about newer releases and EOL state.
 
     Only used as a fallback when the local instance could not be asked; the
-    request contains nothing but the version numbers.
+    request contains nothing but the version numbers. php_version is the PHP
+    release of the instance, if known.
     """
     parts = parse_version(version)
     if not parts:
         return {}
     padded = (list(parts) + [0, 0, 0, 0])[:4]
-    version_string = "x".join(str(part) for part in padded) + "xinstalledatx0xstablexxx0x0x0x0x0"
+    php = parse_php_version(php_version)
+    php_parts = php.number if php is not None else UPDATER_FALLBACK_PHP
+    # version (4 parts), installed, updated, channel, edition, build, PHP (3 parts)
+    version_string = "x".join(
+        [*map(str, padded), "installedat", "0", "stable", "", "", *map(str, php_parts)]
+    )
 
     try:
         response = requests.get(
@@ -520,7 +534,7 @@ def _compute_rating(
     Map the collected evidence onto the 0-5 scale of the Scan API.
 
     5 (A+) fully up to date, 4 (A) update available inside the branch,
-    3 (C) a whole major release behind, 2 (D) known vulnerabilities,
+    3 (C) a major release behind on a branch not known to be supported, 2 (D) known vulnerabilities,
     1 (E) critical or high vulnerabilities, 0 (F) end of life.
     """
     if eol:
@@ -618,15 +632,17 @@ def scan(
     # for a current release and for one whose branch is no longer served, so it
     # cannot tell the two apart on its own.
     eol = False
+    branch_supported = False
     if _is_nextcloud(product) and settings.use_release_schedule:
         schedule_eol = is_end_of_life(version, settings.supported_majors)
         eol = bool(schedule_eol)
+        branch_supported = schedule_eol is False
 
     update_available = update_info.available
     available_version = update_info.available_version
 
-    if not update_info.known and settings.use_updater_server:
-        updater = _query_updater_server(version, settings)
+    if not update_info.known and settings.use_updater_server and _is_nextcloud(product):
+        updater = _query_updater_server(version, settings, update_info.php_version)
         if updater:
             update_available = bool(updater.get("available"))
             available_version = updater.get("available_version") or available_version
@@ -637,6 +653,8 @@ def scan(
                 available_version=available_version,
                 source="updater server",
                 error=update_info.error,
+                php_version=update_info.php_version,
+                php_source=update_info.php_source,
             )
 
     latest_in_branch: bool | None = None
@@ -674,12 +692,17 @@ def scan(
             Finding("httpsAvailable", "critical", False, f"HTTPS unusable: {https_unavailable}"),
         )
 
+    # A new major release is only offered once the installed branch is fully
+    # patched. While that branch is supported the upgrade is optional: it is
+    # reported, but does not lower the rating.
+    optional_upgrade = behind_branch and branch_supported
+
     rating = _compute_rating(
         eol=eol,
         vulnerabilities=vulnerabilities,
-        update_available=update_available,
+        update_available=update_available and not optional_upgrade,
         latest_in_branch=latest_in_branch,
-        behind_branch=behind_branch,
+        behind_branch=behind_branch and not optional_upgrade,
         findings=findings,
         settings=settings,
     )

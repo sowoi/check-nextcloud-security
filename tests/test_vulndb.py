@@ -3,6 +3,8 @@
 import json
 from unittest.mock import MagicMock
 
+import pytest
+
 from nextcloud_local_scan.scanner import ScannerSettings, _query_updater_server
 from nextcloud_local_scan.vulndb import load_database
 
@@ -121,3 +123,24 @@ def test_updater_server_error_means_up_to_date(mocker):
     mocker.patch("nextcloud_local_scan.scanner.requests.get", return_value=response)
 
     assert _query_updater_server("30.0.4.0", ScannerSettings()) == {"available": False}
+
+
+@pytest.mark.parametrize(
+    ("php_version", "expected"),
+    [
+        (None, "99x0x0"),
+        ("not a version", "99x0x0"),
+        ("8.3.12", "8x3x12"),
+        ("8.2.7-1~deb12u1", "8x2x7"),
+    ],
+)
+def test_updater_server_query_carries_a_usable_php_version(mocker, php_version, expected):
+    """PHP 0.0.0 makes the server hide every release, so it must never be sent."""
+    response = MagicMock(text="")
+    get = mocker.patch("nextcloud_local_scan.scanner.requests.get", return_value=response)
+
+    _query_updater_server("34.0.6.1", ScannerSettings(), php_version)
+
+    assert get.call_args.kwargs["params"] == {
+        "version": f"34x0x6x1xinstalledatx0xstablexxx{expected}"
+    }
